@@ -1432,10 +1432,23 @@ fn apply_theme(hwnd: HWND) -> Option<LRESULT> {
         };
 
         if let Some(inner) = rc_from_hwnd(hwnd) {
-            let mut inner = inner.borrow_mut();
+            // Read the configuration values we need, then drop the
+            // borrow before calling any Win32 APIs.  Those APIs can
+            // synchronously dispatch further window messages (such as
+            // WM_WINDOWPOSCHANGED) that re-enter our window proc and
+            // attempt to borrow again, which would otherwise panic.
+            let (system_backdrop, window_decorations, acrylic_accent_color) =
+                match inner.try_borrow() {
+                    Ok(inner) => (
+                        inner.config.win32_system_backdrop,
+                        inner.config.window_decorations,
+                        inner.config.win32_acrylic_accent_color,
+                    ),
+                    Err(_) => return None,
+                };
 
             // Set Acrylic or Mica system Backdrop
-            let pv_attribute = match inner.config.win32_system_backdrop {
+            let pv_attribute = match system_backdrop {
                 SystemBackdrop::Auto => DWM_SYSTEMBACKDROP_TYPE::DWMSBT_AUTO,
                 SystemBackdrop::Disable => DWM_SYSTEMBACKDROP_TYPE::DWMSBT_NONE,
                 SystemBackdrop::Acrylic => DWM_SYSTEMBACKDROP_TYPE::DWMSBT_TRANSIENTWINDOW,
@@ -1443,7 +1456,7 @@ fn apply_theme(hwnd: HWND) -> Option<LRESULT> {
                 SystemBackdrop::Tabbed => DWM_SYSTEMBACKDROP_TYPE::DWMSBT_TABBEDWINDOW,
             };
 
-            let margins = match inner.config.window_decorations {
+            let margins = match window_decorations {
                 WindowDecorations::TITLE => -1,
                 _ => 0,
             };
@@ -1467,16 +1480,16 @@ fn apply_theme(hwnd: HWND) -> Option<LRESULT> {
                     std::mem::size_of_val(&pv_attribute) as u32,
                 );
             } else {
-                let mut colour = inner.config.win32_acrylic_accent_color.to_srgb_u8();
+                let mut colour = acrylic_accent_color.to_srgb_u8();
                 colour.3 = if colour.3 == 0 { 1 } else { colour.3 }; // acrylic doesn't like to have 0 alpha
 
                 let mut policy = ACCENT_POLICY {
-                    AccentState: if inner.config.win32_system_backdrop == SystemBackdrop::Acrylic {
+                    AccentState: if system_backdrop == SystemBackdrop::Acrylic {
                         ACCENT_STATE::ACCENT_ENABLE_ACRYLICBLURBEHIND as _
                     } else {
                         ACCENT_STATE::ACCENT_DISABLED as _
                     },
-                    AccentFlags: if inner.config.win32_system_backdrop == SystemBackdrop::Acrylic {
+                    AccentFlags: if system_backdrop == SystemBackdrop::Acrylic {
                         2
                     } else {
                         0
@@ -1501,12 +1514,11 @@ fn apply_theme(hwnd: HWND) -> Option<LRESULT> {
 
                 if !*IS_WIN10 && !*IS_WIN11_22H2 {
                     // For build versions less than 22h2 but are still win11
-                    let mica_enabled: u32 =
-                        if inner.config.win32_system_backdrop == SystemBackdrop::Mica {
-                            1
-                        } else {
-                            0
-                        };
+                    let mica_enabled: u32 = if system_backdrop == SystemBackdrop::Mica {
+                        1
+                    } else {
+                        0
+                    };
                     DwmSetWindowAttribute(
                         hwnd,
                         DWMWA_MICA_EFFECT,
@@ -1516,11 +1528,15 @@ fn apply_theme(hwnd: HWND) -> Option<LRESULT> {
                 }
             }
 
-            if appearance != inner.appearance {
-                inner.appearance = appearance;
-                inner
-                    .events
-                    .dispatch(WindowEvent::AppearanceChanged(appearance));
+            // Re-acquire the borrow briefly only for the appearance update.
+            // If another frame holds the borrow (we were reentered), skip.
+            if let Ok(mut inner) = inner.try_borrow_mut() {
+                if appearance != inner.appearance {
+                    inner.appearance = appearance;
+                    inner
+                        .events
+                        .dispatch(WindowEvent::AppearanceChanged(appearance));
+                }
             }
         }
     }
@@ -1567,9 +1583,16 @@ unsafe fn wm_size(hwnd: HWND, _msg: UINT, _wparam: WPARAM, _lparam: LPARAM) -> O
     let mut should_pump = false;
 
     if let Some(inner) = rc_from_hwnd(hwnd) {
-        let mut inner = inner.borrow_mut();
-        should_paint = inner.check_and_call_resize_if_needed();
-        should_pump = inner.in_size_move;
+        // Use try_borrow_mut so that reentrant dispatch of
+        // WM_WINDOWPOSCHANGED (e.g. from DwmSetWindowAttribute inside
+        // apply_theme) doesn't cause a RefCell double-borrow panic.
+        if let Ok(mut inner) = inner.try_borrow_mut() {
+            should_paint = inner.check_and_call_resize_if_needed();
+            should_pump = inner.in_size_move;
+        } else {
+            // Upper levels own the borrow; take the default action
+            return None;
+        }
     }
 
     if should_paint {
@@ -2069,7 +2092,14 @@ unsafe fn ime_set_context(
     lparam: LPARAM,
 ) -> Option<LRESULT> {
     let inner = rc_from_hwnd(hwnd)?;
-    let inner = inner.borrow_mut();
+    let inner = match inner.try_borrow_mut() {
+        Ok(inner) => inner,
+        Err(_) => {
+            // We've been called recursively and the upper levels
+            // own the borrow. Just take the default action
+            return None;
+        }
+    };
 
     if inner.config.ime_preedit_rendering == ImePreeditRendering::System {
         return None;
@@ -2089,7 +2119,14 @@ unsafe fn ime_end_composition(
 ) -> Option<LRESULT> {
     // IME was cancelled
     let inner = rc_from_hwnd(hwnd)?;
-    let mut inner = inner.borrow_mut();
+    let mut inner = match inner.try_borrow_mut() {
+        Ok(inner) => inner,
+        Err(_) => {
+            // We've been called recursively and the upper levels
+            // own the borrow. Just take the default action
+            return None;
+        }
+    };
 
     if inner.config.ime_preedit_rendering == ImePreeditRendering::System {
         return None;
@@ -2108,7 +2145,14 @@ unsafe fn ime_composition(
     lparam: LPARAM,
 ) -> Option<LRESULT> {
     let inner = rc_from_hwnd(hwnd)?;
-    let mut inner = inner.borrow_mut();
+    let mut inner = match inner.try_borrow_mut() {
+        Ok(inner) => inner,
+        Err(_) => {
+            // We've been called recursively and the upper levels
+            // own the borrow. Just take the default action
+            return None;
+        }
+    };
 
     if inner.config.ime_preedit_rendering == ImePreeditRendering::System {
         return None;
